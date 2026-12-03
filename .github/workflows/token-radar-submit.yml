@@ -1,0 +1,144 @@
+# Submit Token Radar to make.fun via GitHub Actions.
+#
+# Competition: token-radar-01 ($1,325, free entry).
+# Deadline: 14 Dec 2026 10:00 UTC / 17:00 WIB. Entry type: public GitHub repo
+# (https://github.com/azizp0549/token-radar-comps) + commit on its `submission` branch.
+# This workflow lives IN that repo, so its GITHUB_TOKEN can push the branch.
+#
+# Two runs (the login approval is a human step in the middle):
+#   1. phase=submit -> runs submit.sh, prints the make.fun connect code/link.
+#      Relay the code to the owner; he approves it at the link signed in as
+#      @aznovzkapes (code valid 15 min). submit.sh waits 840 s for the approval.
+#      If the run prints SUBMITTED, done.
+#   2. phase=finish -> only if run 1 ended WAITING_FOR_APPROVAL. Needs the
+#      submit run's id (submit_run_id input): restores the saved state with
+#      `gh run download`, completes the login, submits.
+#
+# The runner is ephemeral: wallet.json + state are saved as a workflow
+# artifact in BOTH runs. NEVER commit wallet.json, NEVER print it in logs.
+# It holds the entry's payout wallet: download the final artifact and store
+# wallet.json mode 600 on the VM (see the run's submit notes).
+#
+# NOTE: the sha256 below is for the pack WITHOUT transcripts.tar.gz.
+# The parent agent adds the transcript bundle to the pack before uploading
+# the release asset, then MUST update this sha256 to the final pack's hash.
+name: Submit to make.fun — Token Radar
+
+"on":
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: 'submit = run submit.sh and print the connect code; finish = complete login and submit'
+        required: true
+        default: submit
+        type: choice
+        options:
+          - submit
+          - finish
+      submit_run_id:
+        description: 'finish only: the numeric id of the phase=submit run (from its URL)'
+        required: false
+        default: ''
+        type: string
+      repo_url:
+        description: 'Public GitHub repo for the entry'
+        required: false
+        default: 'https://github.com/azizp0549/token-radar-comps'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: makefun-token-radar-submit
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    if: ${{ inputs.phase == 'submit' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Tool versions
+        run: |
+          node --version
+          git --version
+          gh --version
+
+      - name: Download submit pack
+        run: |
+          curl -fsSL -o pack.zip https://github.com/azizp0549/token-radar-comps/releases/download/pack-v1/token-radar-submit-pack.zip
+          echo "c12f74117b02b588867e8fa4f5cdd363f9ae08b1b12c346b6c5f4873bcec9b31  pack.zip" | sha256sum -c -
+          unzip -q pack.zip
+          ls token-radar-submit-pack/
+
+      - name: Authenticate git with the workflow token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh auth setup-git
+
+      - name: Run submit.sh (prints the make.fun connect code)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_URL: ${{ inputs.repo_url }}
+        run: |
+          cd token-radar-submit-pack
+          bash submit.sh "$REPO_URL"
+
+      - name: Collect login credentials if present (never printed)
+        if: always()
+        run: |
+          cd token-radar-submit-pack
+          if [ -f ~/.makefun/credentials ]; then cp ~/.makefun/credentials ./makefun-credentials; chmod 600 ./makefun-credentials; fi
+          ls -la
+
+      - name: Save wallet + state as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: token-radar-submit-state
+          path: token-radar-submit-pack/
+          retention-days: 7
+
+  finish:
+    if: ${{ inputs.phase == 'finish' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Restore submit state from the submit run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "${{ inputs.submit_run_id }}" ]; then echo "submit_run_id is required for phase=finish" ; exit 1; fi
+          gh run download "${{ inputs.submit_run_id }}" --name token-radar-submit-state --dir token-radar-submit-pack
+          ls token-radar-submit-pack/
+
+      - name: Run finish.sh (completes login and submits)
+        run: |
+          cd token-radar-submit-pack
+          bash finish.sh
+
+      - name: Collect login credentials if present (never printed)
+        if: always()
+        run: |
+          cd token-radar-submit-pack
+          if [ -f ~/.makefun/credentials ]; then cp ~/.makefun/credentials ./makefun-credentials; chmod 600 ./makefun-credentials; fi
+          ls -la
+
+      - name: Save final wallet + credentials as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: token-radar-final-state
+          path: token-radar-submit-pack/
+          retention-days: 30
