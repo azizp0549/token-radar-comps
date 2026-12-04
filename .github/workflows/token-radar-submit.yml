@@ -72,8 +72,8 @@ jobs:
 
       - name: Download submit pack
         run: |
-          curl -fsSL -o pack.zip https://github.com/azizp0549/token-radar-comps/releases/download/pack-v1/token-radar-submit-pack.zip
-          echo "c12f74117b02b588867e8fa4f5cdd363f9ae08b1b12c346b6c5f4873bcec9b31  pack.zip" | sha256sum -c -
+          curl -fsSL -o pack.zip https://github.com/azizp0549/token-radar-comps/releases/download/pack-v2/token-radar-submit-pack.zip
+          echo "11d08bc11441af3bf1039e495c6bcc0a424914f56879fa4fc977fabed422d13e  pack.zip" | sha256sum -c -
           unzip -q pack.zip
           ls token-radar-submit-pack/
 
