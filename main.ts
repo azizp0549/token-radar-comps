@@ -1,7 +1,7 @@
 // Token radar entry (Node 22, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
-// scores every pre-token protocol with the radar-2 model in lib/model.ts,
+// scores every pre-token protocol with the radar-4 model in lib/model.ts,
 // writes the ranked board to /output/board.json, and copies this repository's
 // dashboard/ and screenshots/ to /output. Last, it writes /output/dossier.json
 // with the vendored make.fun library.
@@ -84,7 +84,16 @@ for (const name of shots) {
 // The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
 
+const top = board[0]!;
+const keptValue = radar.value_ladder.filter((r) => r.kept);
+const keptOdds = radar.odds_ladder.find((r) => r.kept);
+// The caps live in the dossier, so the summary reports the sizes that count against them.
+const dossierBytes = statSync(join(out, 'dossier.json')).size;
+const shotSizes = shots.map((n) => `${n} ${statSync(join(out, 'screenshots', n)).size.toLocaleString('en-US')} B`).join(', ');
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.fit.priced} priced comps, ${radar.fit.set_aside} set aside; trimmed ${radar.fit_trimmed.priced})\n` +
+    `token radar: value miss leave-one-out x${keptValue[keptValue.length - 1]!.loo_miss}, walk-forward x${keptValue[keptValue.length - 1]!.wf_miss} (full set); odds Brier ${keptOdds !== undefined ? `${keptOdds.loo_brier} LOO / ${keptOdds.wf_brier} WF (${keptOdds.model})` : 'no model beat the base rate'}\n` +
+    `token radar: top ${top.name} $${top.implied_value_usd.toLocaleString('en-US')} implied, odds ${top.token_odds}; farm ${radar.farm_counts.farm}, marginal ${radar.farm_counts.marginal}, skip ${radar.farm_counts.skip}\n` +
+    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n` +
+    `token radar: dossier ${dossierBytes.toLocaleString('en-US')} B of 1,572,864 B; screenshots ${shotSizes}\n`,
 );
