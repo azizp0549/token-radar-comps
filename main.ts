@@ -1,16 +1,13 @@
-// Token radar entry (Node 22, standard library only).
+// Token radar, model radar-5: read the sealed snapshot, score the board,
+// write the dashboard's data, copy the dashboard and its screenshots, and
+// write the dossier the judge reads.
 //
-// Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
-// scores every pre-token protocol with the radar-4 model in lib/model.ts,
-// writes the ranked board to /output/board.json, and copies this repository's
-// dashboard/ and screenshots/ to /output. Last, it writes /output/dossier.json
-// with the vendored make.fun library.
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input /path/to/snapshot.json
 //
-// The dashboard is a static page, no framework and no network: dashboard/
-// reads /output/data.js, which this program writes from the same board.
-//
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+// The output directory is only ever created and written into -- never
+// removed, never re-permissioned. The grader mounts /output for the program,
+// and deleting or chmod-ing a mount point fails the run, so this program
+// does mkdir + write and nothing else to the directory itself.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -20,7 +17,7 @@ import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 
-/** The scorer's own caps: the text cap shapes the bytes, the rest refuse. */
+/** The scorer's own caps (reference/gate.json): the text cap shapes the bytes, the rest refuse. */
 const TEXT_MAX_BYTES = 65_536;
 const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
@@ -70,30 +67,45 @@ function copyFiles(from: string, to: string): string[] {
 
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
-}
 for (const name of shots) {
   if (!IMAGE_NAME.test(name)) {
     process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
     process.exit(1);
   }
 }
+if (shots.length < 3) {
+  // The board and the dashboard are written, so the screenshots can be taken
+  // from this partial output; the dossier needs them, so it waits for the
+  // next run, once screenshots/ holds the three views.
+  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
+  process.stderr.write(`token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')} and ${join(out, 'dashboard')} (3 files); re-run once the screenshots exist\n`);
+  process.exit(1);
+}
 
 // The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+const dossier = buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } });
+writeFileSync(join(out, 'dossier.json'), dossier);
 
-const top = board[0]!;
-const keptValue = radar.value_ladder.filter((r) => r.kept);
-const keptOdds = radar.odds_ladder.find((r) => r.kept);
-// The caps live in the dossier, so the summary reports the sizes that count against them.
-const dossierBytes = statSync(join(out, 'dossier.json')).size;
-const shotSizes = shots.map((n) => `${n} ${statSync(join(out, 'screenshots', n)).size.toLocaleString('en-US')} B`).join(', ');
-process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.fit.priced} priced comps, ${radar.fit.set_aside} set aside; trimmed ${radar.fit_trimmed.priced})\n` +
-    `token radar: value miss leave-one-out x${keptValue[keptValue.length - 1]!.loo_miss}, walk-forward x${keptValue[keptValue.length - 1]!.wf_miss} (full set); odds Brier ${keptOdds !== undefined ? `${keptOdds.loo_brier} LOO / ${keptOdds.wf_brier} WF (${keptOdds.model})` : 'no model beat the base rate'}\n` +
-    `token radar: top ${top.name} $${top.implied_value_usd.toLocaleString('en-US')} implied, odds ${top.token_odds}; farm ${radar.farm_counts.farm}, marginal ${radar.farm_counts.marginal}, skip ${radar.farm_counts.skip}\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n` +
-    `token radar: dossier ${dossierBytes.toLocaleString('en-US')} B of 1,572,864 B; screenshots ${shotSizes}\n`,
-);
+// --- the fitted numbers, printed so the build log can quote them honestly.
+const keptValue = radar.value_ladder.filter((r) => r.kept).map((r) => r.term).join(', ');
+const keptValLast = radar.value_ladder.filter((r) => r.kept).slice(-1)[0]!;
+const baseVal = radar.value_ladder.find((r) => r.term === 'size curve + category effect')!;
+const flatVal = radar.value_ladder.find((r) => r.term === 'flat median multiple')!;
+const keptValTrim = radar.value_ladder_trimmed.filter((r) => r.kept).slice(-1)[0]!;
+const keptOdds = radar.odds_ladder.find((r) => r.kept)!;
+const top5 = board.slice(0, 5).map((r) => `#${r.rank} ${r.name} $${r.implied_value_usd.toLocaleString('en-US')} odds ${r.token_odds} ${r.verdict.tier} ${r.verdict.net_usd >= 0 ? '+' : ''}$${r.verdict.net_usd}`);
+const lines = [
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored`,
+  `token radar: value kept (full ${radar.fit.priced}): ${keptValue}: LOO x${keptValLast.loo_miss} / WF x${keptValLast.wf_miss} (base x${baseVal.loo_miss} / x${baseVal.wf_miss}; flat baseline x${flatVal.loo_miss} / x${flatVal.wf_miss})`,
+  `token radar: value kept (trimmed ${radar.fit_trimmed.priced}): LOO x${keptValTrim.loo_miss} / WF x${keptValTrim.wf_miss}`,
+  `token radar: range WF coverage P25-P75 ${(radar.range.wf_inside_2575 * 100).toFixed(1)}% (stated 50%), P10-P90 ${(radar.range.wf_inside_1090 * 100).toFixed(1)}% (stated 80%), n=${radar.range.wf_n}`,
+  `token radar: odds kept: ${keptOdds.model}, lambda ${radar.odds_lambda_chosen}, Brier LOO ${keptOdds.loo_brier} / WF ${keptOdds.wf_brier} (base ${radar.odds_base_brier_loo} / ${radar.odds_base_brier_wf})`,
+  `token radar: odds lambda grid: ${radar.odds_lambda_grid.map((g) => `lam ${g.lambda}: ${g.loo_brier}/${g.wf_brier}`).join('; ')}`,
+  `token radar: calibration guard ${radar.odds_guard.calibration_pass ? 'PASS' : 'FAIL'}: peers ${radar.odds_guard.peers}, actual token rate ${radar.odds_guard.token_rate}, peer mean ${radar.odds_guard.peer_mean}, peer odds ${radar.odds_guard.peer_odds_min}..${radar.odds_guard.peer_odds_max}, top-10 odds ${radar.odds_guard.top10_odds_min}..${radar.odds_guard.top10_odds_max}`,
+  `token radar: calibration buckets: ${radar.odds_guard.buckets.map((b) => `${b.band} n=${b.peers} actual ${b.actual_rate}`).join('; ')}`,
+  `token radar: farm counts at defaults: FARM ${radar.farm_counts.farm}, MARGINAL ${radar.farm_counts.marginal}, SKIP ${radar.farm_counts.skip}; top-5 watchlist ${radar.odds_guard.board_top5_watchlist}/5`,
+  `token radar: top-5: ${top5.join(' | ')}`,
+  `token radar: checksum ${radar.checksum}; accounting sums to ${radar.accounting.reduce((s, g) => s + g.count, 0)}`,
+  `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')} (${dossier.length} bytes)`,
+];
+process.stdout.write(`${lines.join('\n')}\n`);
