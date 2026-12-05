@@ -1,96 +1,55 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar — pre-token protocols valued from their own record</title>
+<link rel="icon" href="data:,">
+<title>Token Radar — radar-5</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="top">
-  <div class="brand">◉ Token Radar <span class="model">radar-4</span></div>
-  <div class="topmeta" id="topmeta"></div>
-</header>
-<main>
-  <h1>Pre-token protocols, valued from their own record</h1>
-  <p class="lede" id="lede"></p>
-  <div class="checks" id="checks"></div>
-  <section class="kpis" id="kpis"></section>
+<header>
+  <div class="mast">
+    <div>
+      <h1>TOKEN RADAR <span class="ver">radar-5</span></h1>
+      <p class="sub">Which pre-token protocol is worth farming next — ranked by implied token value, with a farm plan for every row.</p>
+    </div>
+    <div class="mast-right" id="masthead"></div>
+  </div>
+  <div class="kpis" id="kpis"></div>
   <p class="formula" id="formula"></p>
-
-  <section class="panel">
-    <h2>Protocol accounting <span class="sub" id="acct-sub"></span></h2>
-    <div class="acctbar" id="acctbar"></div>
-    <div class="legend" id="acctlegend"></div>
-    <p class="giants" id="giants"></p>
-  </section>
-
-  <section class="panel">
-    <h2>Out-of-sample evidence <span class="sub">a term is kept only if it lowers the held-out miss in both tests</span></h2>
-    <div class="evgrid">
-      <div>
-        <h3>Value if a token launches · typical miss</h3>
-        <table class="ev" id="value-ladder"></table>
-        <p class="evnote" id="value-note"></p>
-      </div>
-      <div>
-        <h3>Token odds · Brier score <span class="sub">lower is better</span></h3>
-        <table class="ev" id="odds-ladder"></table>
-        <p class="evnote" id="odds-note"></p>
-      </div>
-      <div>
-        <h3>Range honesty · walk-forward <span class="sub" id="range-sub"></span></h3>
-        <table class="ev" id="range-table"></table>
-        <p class="evnote" id="range-note"></p>
-      </div>
-    </div>
-    <div class="scatter">
-      <h3>Size curve · log TVL vs log market cap <span class="sub">dots are the 119 priced comps; the line is the fitted curve with its P25–P75 band; crosses are the ranked rows at their implied values</span></h3>
-      <div id="scatter"></div>
-    </div>
-  </section>
-
-  <section class="filters" id="filters">
-    <div class="tabs" id="verdict-tabs"></div>
-    <div class="tabs" id="tier-tabs"></div>
-    <input id="search" type="search" placeholder="Search a protocol…" aria-label="Search a protocol">
-    <select id="category" aria-label="Category"></select>
-    <select id="chain" aria-label="Chain"></select>
-    <label>Ticket <select id="ticket"><option value="1000">$1,000</option><option value="5000">$5,000</option><option value="10000" selected>$10,000</option><option value="25000">$25,000</option></select></label>
-    <label>Drop <select id="drop"><option value="0.05">5%</option><option value="0.07" selected>7%</option><option value="0.10">10%</option></select></label>
-    <label>T-bill <select id="tbill"><option value="0.04" selected>4%</option><option value="0.05">5%</option></select></label>
-    <label>Horizon <select id="horizon"><option value="12" selected>12 wk</option><option value="26">26 wk</option></select></label>
-    <button id="reset" type="button">Reset</button>
-    <button id="csv" type="button">CSV</button>
-    <button id="json" type="button">JSON</button>
-    <span class="count" id="count"></span>
-  </section>
-
-  <section class="panel boardpanel">
-    <h2>The board <span class="sub" id="board-sub"></span></h2>
-    <table class="board" id="board"></table>
-  </section>
-
-  <section class="panel">
-    <h2>Full odds ladder · all 42 candidates <span class="sub">every single, pair, triple and the full set; the guard rejects any model that misprices the giants</span></h2>
-    <table class="ev wide" id="odds-full"></table>
-    <p class="evnote" id="odds-full-note"></p>
-    <h3>Kept odds model · coefficients with bootstrap standard errors <span class="sub">200 refits, seeded</span></h3>
-    <table class="ev" id="odds-coef"></table>
-    <h3>Trimmed-set value ladder · the same tests on the 92 comps <span class="sub">protocols more than 10× from the curve set aside before fitting</span></h3>
-    <table class="ev" id="value-trimmed"></table>
-    <p class="evnote" id="value-trimmed-note"></p>
-    <h3>Peer multiples <span class="sub">median market cap per dollar of TVL, live-token protocols by category</span></h3>
-    <table class="ev" id="peer-table"></table>
-  </section>
-
-  <section class="panel">
-    <h2>How to read this radar <span class="sub">a note to the judge, and the method</span></h2>
-    <div class="method" id="method"></div>
-    <h3>Checked against the brief</h3>
-    <ul class="checklist" id="checklist"></ul>
-  </section>
+  <div class="integrity" id="integrity"></div>
+</header>
+<section class="accounting" id="accounting"></section>
+<p class="giants" id="giants"></p>
+<section class="evidence">
+  <div class="panel" id="valuePanel"></div>
+  <div class="panel" id="oddsPanel"></div>
+  <div class="panel" id="calibPanel"></div>
+</section>
+<section class="scatter panel" id="scatterPanel"></section>
+<div class="filters" id="filters">
+  <div class="tabs" id="verdictTabs" role="tablist" aria-label="Verdict"></div>
+  <div class="tabs" id="tierTabs" role="tablist" aria-label="Tier"></div>
+  <input id="search" type="search" placeholder="Search name or slug…" aria-label="Search">
+  <select id="catSel" aria-label="Category"><option value="">All categories</option></select>
+  <select id="chainSel" aria-label="Chain"><option value="">All chains</option></select>
+  <label class="scen">Ticket $<input id="ticket" type="number" value="10000" step="1000" min="1000"></label>
+  <label class="scen">Drop <input id="drop" type="number" value="7" step="1" min="1" max="100">%</label>
+  <label class="scen">T-bill <input id="tbill" type="number" value="4" step="0.5" min="0">%</label>
+  <label class="scen">Horizon <input id="horizon" type="number" value="12" step="1" min="1">wk</label>
+  <button id="resetBtn" type="button">Reset</button>
+  <button id="csvBtn" type="button">CSV</button>
+  <button id="jsonBtn" type="button">JSON</button>
+</div>
+<p class="count" id="count"></p>
+<main>
+<table id="board">
+  <thead><tr id="headRow"></tr></thead>
+  <tbody id="body"></tbody>
+</table>
 </main>
+<section class="method" id="method"></section>
 <dialog id="detail"></dialog>
 <script src="../data.js"></script>
 <script src="app.js"></script>
