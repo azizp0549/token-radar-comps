@@ -3,54 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
-<title>Token Radar — radar-5</title>
+<title>Token Radar v6: pre-token protocols ranked by implied value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header>
-  <div class="mast">
-    <div>
-      <h1>TOKEN RADAR <span class="ver">radar-5</span></h1>
-      <p class="sub">Which pre-token protocol is worth farming next — ranked by implied token value, with a farm plan for every row.</p>
-    </div>
-    <div class="mast-right" id="masthead"></div>
-  </div>
-  <div class="kpis" id="kpis"></div>
-  <p class="formula" id="formula"></p>
-  <div class="integrity" id="integrity"></div>
-</header>
-<section class="accounting" id="accounting"></section>
-<p class="giants" id="giants"></p>
-<section class="evidence">
-  <div class="panel" id="valuePanel"></div>
-  <div class="panel" id="oddsPanel"></div>
-  <div class="panel" id="calibPanel"></div>
-</section>
-<section class="scatter panel" id="scatterPanel"></section>
-<div class="filters" id="filters">
-  <div class="tabs" id="verdictTabs" role="tablist" aria-label="Verdict"></div>
-  <div class="tabs" id="tierTabs" role="tablist" aria-label="Tier"></div>
-  <input id="search" type="search" placeholder="Search name or slug…" aria-label="Search">
-  <select id="catSel" aria-label="Category"><option value="">All categories</option></select>
-  <select id="chainSel" aria-label="Chain"><option value="">All chains</option></select>
-  <label class="scen">Ticket $<input id="ticket" type="number" value="10000" step="1000" min="1000"></label>
-  <label class="scen">Drop <input id="drop" type="number" value="7" step="1" min="1" max="100">%</label>
-  <label class="scen">T-bill <input id="tbill" type="number" value="4" step="0.5" min="0">%</label>
-  <label class="scen">Horizon <input id="horizon" type="number" value="12" step="1" min="1">wk</label>
-  <button id="resetBtn" type="button">Reset</button>
-  <button id="csvBtn" type="button">CSV</button>
-  <button id="jsonBtn" type="button">JSON</button>
-</div>
-<p class="count" id="count"></p>
-<main>
-<table id="board">
-  <thead><tr id="headRow"></tr></thead>
-  <tbody id="body"></tbody>
-</table>
-</main>
-<section class="method" id="method"></section>
-<dialog id="detail"></dialog>
+<a class="skip" href="#board">Skip to the board</a>
+<main id="board" tabindex="-1" aria-busy="true"></main>
 <script src="../data.js"></script>
 <script src="app.js"></script>
 </body>
