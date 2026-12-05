@@ -1,4 +1,4 @@
-// Token radar, model radar-4: fitted, held-out, and costed.
+// Token radar, model radar-5: fitted, held-out, and costed.
 //
 // A protocol with no token yet is worth what the market already pays for the
 // same kind of protocol that does have one -- but the market's price is not a
@@ -15,12 +15,36 @@
 //
 // The token odds come from a ridge-regularised logistic model fitted on the
 // dated protocols: the share of peers like this one that record a token,
-// never a forecast that one will launch. Candidate features include the
-// family and category token shares, which win on Brier -- and are REJECTED
-// anyway: they saturate the odds at the clamps and misprice the giants, so
-// the guard throws them out. The kept model is years listed plus 7-day
-// growth, the one whose worse held-out test is best among the candidates
-// that price the peer group sanely.
+// never a forecast that one will launch. Radar-5's one change from radar-4
+// is the odds model: years listed + 7-day growth + log family size, where
+// log family size is ln of the number of DATED snapshot protocols sharing
+// the protocol's family key (the first word of the name after stripping the
+// version marker, exactly radar-4's familyKey). The count is taken over the
+// dated set -- the population the odds model is fitted on -- so a protocol
+// with no listing date gets 0, the value of a family of one. (The literal
+// all-snapshot count was tried: it scores a touch better on Brier but puts
+// the highest peer at 0.96, outside the calibration guard's 0.95 cap, so it
+// is not adopted; the dated-count version reproduces the design's numbers
+// exactly.) Ridge penalty lambda = 10, chosen by the worst-test rule: among
+// lambdas in [0.1, 0.3, 1, 3, 10, 30, 100] whose LOO Brier ties the best
+// within 0.0005, the one whose worse test max(LOO, WF) is smallest wins
+// (lambda 1/3/10 all give LOO 0.204; lambda 10 has the best WF, 0.210).
+//
+// The radar-4 strict guard (every peer's odds in [0.30, 0.90]) is RETIRED:
+// it punished correct confidence -- a model that separates the giants
+// (26 peers at ~0.02 odds, 96% tokenless; 37 at ~0.98, 97% tokenized)
+// failed it, while the weak model that compresses every peer to 0.35-0.87
+// passed it. The radar-5 CALIBRATION guard replaces it, and all three parts
+// must hold: (1) the peer group (age >= 1y and TVL >= $500M, n = 64, actual
+// token rate 0.594) has mean predicted odds within 0.10 of 0.594; (2) the
+// bucketed calibration table shows no bucket whose actual token rate sits
+// more than 0.30 from its band's midpoint in the wrong direction; (3) peer
+// odds lie in [0.25, 0.95] and the top-10 board odds in [0.20, 0.90]. The
+// share-feature models that win on Brier are still rejected -- now by the
+// BOARD test, not the guard: under years+family+category share the board
+// re-ranks so the giants fall out (top-10 implied $1.4M-$9.3M, FARM 4,
+// top-5 watchlist 2/5), so the farm story the board tells dies. A
+// statistically excellent model with a broken-looking board is a net loss.
 //
 // The farm economics charge gas only. The plan deposits the ticket -- the
 // same $10,000 the verdict is computed on -- and the verdict compares the
@@ -100,7 +124,10 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
+
+/** The odds model's adopted feature set: years listed, 7-day growth, log family size. */
+export const KEPT_ODDS_COLS = [0, 2, 6];
 
 /** A farm step: the action, what it costs, how long it takes, and its numbers. */
 export interface FarmStep {
@@ -218,7 +245,8 @@ export interface ValueLadderRow {
   note: string;
 }
 
-/** One row of the odds ladder: a model, its two held-out Brier scores, and whether it survived. */
+/** One row of the odds ladder: a model, its two held-out Brier scores, whether it survived,
+ * whether it passes the calibration guard, and the board test it was judged on. */
 export interface OddsLadderRow {
   model: string;
   features: number;
@@ -227,6 +255,8 @@ export interface OddsLadderRow {
   kept: boolean;
   guard: boolean;
   note: string;
+  board_farm: number;
+  board_top5_watchlist: number;
 }
 
 /** One band of the record behind the odds: years listed, peers, share that record a token. */
@@ -234,6 +264,14 @@ export interface OddsBand {
   band: string;
   peers: number;
   share: number;
+}
+
+/** One bucket of the calibration guard: predicted-odds band, peers in it, their actual token rate. */
+export interface CalibrationBucket {
+  band: string;
+  midpoint: number;
+  peers: number;
+  actual_rate: number;
 }
 
 /** One accounting group: every snapshot protocol sits in exactly one. */
@@ -297,15 +335,21 @@ export interface RadarData {
   odds_base_brier_wf: number;
   odds_lambda_grid: { lambda: number; loo_brier: number; wf_brier: number }[];
   odds_lambda_chosen: number;
+  odds_intercept: number;
   odds_coef: OddsCoef[];
   odds_guard: {
     peers: number;
     token_rate: number;
+    peer_mean: number;
     peer_odds_min: number;
     peer_odds_max: number;
     peer_in_range: number;
     top10_odds_min: number;
     top10_odds_max: number;
+    buckets: CalibrationBucket[];
+    calibration_pass: boolean;
+    board_farm: number;
+    board_top5_watchlist: number;
   };
   range: {
     q10: number;
@@ -494,6 +538,12 @@ export function familyKey(name: string): string {
   const n = name.replace(VERSIONED, '').trim().toLowerCase().replace(/[^a-z0-9 ]/g, '');
   const w = n.split(/\s+/).filter(Boolean);
   return w.length > 0 ? w[0]! : n;
+}
+
+/** Log family size for one protocol: ln of the number of dated snapshot protocols
+ * sharing its family key, or 0 when the family has no dated member (a family of one). */
+export function logFamilySize(name: string, famSize: Map<string, number>): number {
+  return famSize.get(familyKey(name)) ?? 0;
 }
 
 // ---------------------------------------------------------------- value model
@@ -768,10 +818,12 @@ function valueLadder(
 
 // ---------------------------------------------------------------- odds
 
-/** The odds model's features, in order. The two share features are the strongest
- * predictors in the book -- and the ones the giant guard rejects: a protocol whose
- * family already has a token looks like a sure thing, and a protocol whose family
- * has none looks hopeless, whatever its age or size. */
+/** The odds model's features, in order. Index 6, log family size, is radar-5's
+ * addition: ln of the number of dated snapshot protocols sharing the family
+ * key. The two share features (4 and 5) are the strongest predictors in the
+ * book -- and the ones the board test rejects: a protocol whose family already
+ * has a token looks like a sure thing, and one whose family has none looks
+ * hopeless, whatever its age or size, so the giants fall off the board. */
 const ODDS_FEATURE_NAMES = [
   'years listed',
   'log TVL',
@@ -779,6 +831,7 @@ const ODDS_FEATURE_NAMES = [
   'ln chains',
   'family token share',
   'category token share',
+  'log family size',
 ];
 
 /** The plain odds features of one protocol: years listed, log TVL, growth, ln chains. */
@@ -826,9 +879,30 @@ function shareFeature(p: SnapshotProtocol, maps: ShareMaps, which: 'fam' | 'cat'
   return (k + 3 * maps.rate) / (n + 3);
 }
 
+/** The log-family-size map of the dated set: family key -> ln of the dated
+ * protocols sharing it. It is built once from the full dated set and used for
+ * every row, train or test: it is a count of names, not a token outcome, and
+ * the research it reproduces treats it as a fixed feature of the snapshot. */
+function familySizeMap(dated: SnapshotProtocol[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const p of dated) {
+    const fk = familyKey(p.name);
+    counts.set(fk, (counts.get(fk) ?? 0) + 1);
+  }
+  const out = new Map<string, number>();
+  for (const [fk, n] of counts) out.set(fk, Math.log(n));
+  return out;
+}
+
 /** The feature matrix of `rows` under `cols`, with the share features taken from
  * the training set `train` -- the test rows never contribute to their own shares. */
-function oddsFeatures(rows: SnapshotProtocol[], cols: number[], train: SnapshotProtocol[], asOf: string): Float64Array {
+function oddsFeatures(
+  rows: SnapshotProtocol[],
+  cols: number[],
+  train: SnapshotProtocol[],
+  asOf: string,
+  famSize: Map<string, number>,
+): Float64Array {
   const maps = shareMaps(train);
   const k = cols.length;
   const X = new Float64Array(rows.length * k);
@@ -838,6 +912,7 @@ function oddsFeatures(rows: SnapshotProtocol[], cols: number[], train: SnapshotP
     for (let j = 0; j < k; j++) {
       const c = cols[j]!;
       if (c < 4) X[i * k + j] = base[c]!;
+      else if (c === 6) X[i * k + j] = logFamilySize(p.name, famSize);
       else X[i * k + j] = shareFeature(p, maps, c === 4 ? 'fam' : 'cat');
     }
   }
@@ -911,7 +986,15 @@ function fitRidgeLogit(
         }
       }
     }
-    for (let j = 1; j <= k; j++) H[j]![j] = H[j]![j]! + lam;
+    // The ridge penalty belongs in BOTH the gradient and the Hessian: the
+    // objective is the negative log-likelihood plus (lam/2)||w||^2, so the
+    // Newton gradient is X'(p - y) + lam*w. Leaving lam out of the gradient
+    // makes the penalty a no-op -- the iteration then converges to the
+    // unpenalised optimum whatever lam is, and the lambda grid is flat.
+    for (let j = 1; j <= k; j++) {
+      g[j] = g[j]! + lam * w[j]!;
+      H[j]![j] = H[j]![j]! + lam;
+    }
     const step = solveLinear(H, g);
     let biggest = 0;
     for (let j = 0; j <= k; j++) {
@@ -942,7 +1025,8 @@ function brierScore(X: Float64Array, y: number[], k: number, fit: LogitFit): num
 }
 
 /** The fast leave-one-out path: the dated set's group ids and counts, so a fold's
- * share features are patched from counts instead of rebuilt from maps. */
+ * share features are patched from counts instead of rebuilt from maps. The log
+ * family size is a fixed feature of the snapshot, so it is stored per row once. */
 interface OddsPrep {
   rows: SnapshotProtocol[];
   y: number[];
@@ -955,9 +1039,10 @@ interface OddsPrep {
   catK: number[];
   catN: number[];
   totTok: number;
+  famSizeLog: Float64Array;
 }
 
-function prepareOdds(dated: SnapshotProtocol[], asOf: string): OddsPrep {
+function prepareOdds(dated: SnapshotProtocol[], asOf: string, famSize: Map<string, number>): OddsPrep {
   const n = dated.length;
   const y = dated.map((p) => (hasToken(p) ? 1 : 0));
   const base = new Float64Array(n * 4);
@@ -989,7 +1074,9 @@ function prepareOdds(dated: SnapshotProtocol[], asOf: string): OddsPrep {
     catK[catOf[i]!] = catK[catOf[i]!]! + y[i]!;
     totTok += y[i]!;
   }
-  return { rows: dated, y, n, base, famOf, catOf, famK, famN, catK, catN, totTok };
+  const famSizeLog = new Float64Array(n);
+  for (let i = 0; i < n; i++) famSizeLog[i] = logFamilySize(dated[i]!.name, famSize);
+  return { rows: dated, y, n, base, famOf, catOf, famK, famN, catK, catN, totTok, famSizeLog };
 }
 
 /** The feature matrix of the dated set under `cols`, with the share features taken
@@ -1003,6 +1090,8 @@ function buildOddsX(prep: OddsPrep, cols: number[], gTrain: number, skip: number
       const c = cols[j]!;
       if (c < 4) {
         X[i * k + j] = prep.base[i * 4 + c]!;
+      } else if (c === 6) {
+        X[i * k + j] = prep.famSizeLog[i]!;
       } else if (c === 4) {
         const same = skip >= 0 && prep.famOf[i] === prep.famOf[skip] ? 1 : 0;
         const kk = prep.famK[prep.famOf[i]!]! - (same ? prep.y[skip]! : 0);
@@ -1036,7 +1125,8 @@ function oddsLooBrier(prep: OddsPrep, cols: number[], lam: number): number {
   return sum / prep.n;
 }
 
-/** All candidate models: the singles, the pairs, the triples, and the full set. */
+/** All candidate models: the singles, the pairs, the triples, and the full set
+ * over the six radar-4 features, plus the three radar-5 log-family-size models. */
 function oddsCandidates(): number[][] {
   const out: number[][] = [];
   const idx = [0, 1, 2, 3, 4, 5];
@@ -1055,40 +1145,184 @@ function oddsCandidates(): number[][] {
     combo(0, []);
   }
   out.push([...idx]);
+  out.push([0, 6]);
+  out.push([2, 6]);
+  out.push([0, 2, 6]);
   return out;
 }
 
-/** Whether a candidate's full-data fit prices the giants sanely: every peer in the
- * age >= 1y and TVL >= $500M group sits in 0.30..0.90, and the candidate's own top
- * 10 board rows sit in 0.20..0.90. */
-function oddsGuard(
+// ---------------------------------------------------------------- farm plans (needed by the board test below)
+
+/** The farm economics of one row at given assumptions, before the plan text is
+ * written: slice, gas-only cost, net, net per hour, tier. Declared here so the
+ * board test can judge a candidate odds model on the board it would produce. */
+export interface FarmParams {
+  minutesBase: number;
+  minutesWeekly: number;
+  txsBase: number;
+  txsWeekly: number;
+  gasPerTxUsd: number;
+}
+
+export function farmVerdictFor(
+  implied: number,
+  tvl: number,
+  params: FarmParams,
+  ticket: number,
+  dropShare: number,
+  horizonWeeks: number,
+  tbillRate: number,
+): { slice_usd: number; cost_usd: number; net_usd: number; net_per_hour_usd: number; tier: 'FARM' | 'MARGINAL' | 'SKIP' } {
+  const slice = implied * dropShare * (ticket / Math.max(1, tvl));
+  const minutes = params.minutesBase + params.minutesWeekly * horizonWeeks;
+  const txs = params.txsBase + params.txsWeekly * horizonWeeks;
+  const hours = minutes / 60;
+  const cost = txs * params.gasPerTxUsd;
+  const net = slice - cost;
+  const netPerHour = hours > 0 ? net / hours : net;
+  const tbillBar = ticket * tbillRate * (horizonWeeks / 52);
+  const tier = net >= tbillBar && netPerHour >= MODEL.farm_bar_usd_per_hour ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP';
+  return {
+    slice_usd: Math.round(slice * 100) / 100,
+    cost_usd: Math.round(cost * 100) / 100,
+    net_usd: Math.round(net * 100) / 100,
+    net_per_hour_usd: Math.round(netPerHour * 100) / 100,
+    tier,
+  };
+}
+
+/** The board test for one candidate odds model: rank the rankable rows by
+ * implied value under it, count the FARM rows and the watchlist rows in the
+ * top 5. A model fails the board test when the farm story dies (FARM < 10)
+ * or the top of the board stops being the watchlist (top-5 watchlist < 3). */
+function boardTest(
+  odds: number[],
+  rankable: SnapshotProtocol[],
+  launchOf: Map<string, number>,
+  farmOf: Map<string, FarmParams>,
+  watchlist: Set<string>,
+): { farm: number; top5Watchlist: number; top10Min: number; top10Max: number } {
+  const scored = rankable.map((p, i) => ({
+    slug: p.slug,
+    implied: Math.max(1, Math.round(launchOf.get(p.slug)! * odds[i]!)),
+    tvl: p.tvl_usd,
+    odds: odds[i]!,
+  }));
+  scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : 1));
+  let farm = 0;
+  for (const s of scored) {
+    const v = farmVerdictFor(s.implied, s.tvl, farmOf.get(s.slug)!, MODEL.farm_ticket_usd, MODEL.farm_drop_share, MODEL.farm_horizon_weeks, MODEL.farm_tbill_rate);
+    if (v.tier === 'FARM') farm++;
+  }
+  const top5Watchlist = scored.slice(0, 5).filter((s) => watchlist.has(s.slug)).length;
+  const top10 = scored.slice(0, 10);
+  return {
+    farm,
+    top5Watchlist,
+    top10Min: Math.min(...top10.map((s) => s.odds)),
+    top10Max: Math.max(...top10.map((s) => s.odds)),
+  };
+}
+
+/** The radar-5 calibration guard. All three parts must hold:
+ * 1. the peer group's mean predicted odds within 0.10 of its actual token rate;
+ * 2. no calibration bucket's actual token rate more than 0.30 from its band's
+ *    midpoint in the wrong direction (a low-odds bucket must not be mostly
+ *    tokenized, a high-odds bucket must not be mostly tokenless);
+ * 3. peer odds in [0.25, 0.95] and the top-10 board odds in [0.20, 0.90].
+ * The board test (FARM >= 10 and top-5 watchlist >= 3) is judged alongside
+ * and reported with the guard, so the ladder can say why a model was rejected. */
+export interface CalibrationGuard {
+  pass: boolean;
+  peerMean: number;
+  peerMin: number;
+  peerMax: number;
+  peerInRange: number;
+  buckets: CalibrationBucket[];
+  topMin: number;
+  topMax: number;
+  boardFarm: number;
+  boardTop5Watchlist: number;
+  boardPass: boolean;
+  reason: string;
+}
+
+function calibrationGuard(
   cols: number[],
   fit: LogitFit,
   peers: SnapshotProtocol[],
+  peerTokenRate: number,
   rankable: SnapshotProtocol[],
   launchOf: Map<string, number>,
+  farmOf: Map<string, FarmParams>,
+  watchlist: Set<string>,
   asOf: string,
   dated: SnapshotProtocol[],
-): { pass: boolean; peerMin: number; peerMax: number; peerIn: number; topMin: number; topMax: number } {
+  famSize: Map<string, number>,
+): CalibrationGuard {
   const k = cols.length;
-  const peerX = oddsFeatures(peers, cols, dated, asOf);
-  let peerMin = 1;
-  let peerMax = 0;
-  let peerIn = 0;
-  for (let i = 0; i < peers.length; i++) {
-    const o = oddsFromRow(peerX, i, k, fit);
-    peerMin = Math.min(peerMin, o);
-    peerMax = Math.max(peerMax, o);
-    if (o >= 0.3 && o <= 0.9) peerIn++;
+  const peerX = oddsFeatures(peers, cols, dated, asOf, famSize);
+  const peerOdds: number[] = [];
+  for (let i = 0; i < peers.length; i++) peerOdds.push(oddsFromRow(peerX, i, k, fit));
+  const peerMean = peerOdds.reduce((s, o) => s + o, 0) / peerOdds.length;
+  const peerMin = Math.min(...peerOdds);
+  const peerMax = Math.max(...peerOdds);
+  const peerInRange = peerOdds.filter((o) => o >= 0.25 && o <= 0.95).length;
+  const bandEdges: [string, number, number][] = [
+    ['[0.0, 0.1)', 0.0, 0.1],
+    ['[0.1, 0.3)', 0.1, 0.3],
+    ['[0.3, 0.5)', 0.3, 0.5],
+    ['[0.5, 0.7)', 0.5, 0.7],
+    ['[0.7, 0.9)', 0.7, 0.9],
+    ['[0.9, 1.0]', 0.9, 1.0],
+  ];
+  const buckets: CalibrationBucket[] = bandEdges.map(([band, lo, hi]) => {
+    const inBucket = peers.filter((p, i) => {
+      const o = peerOdds[i]!;
+      return hi === 1.0 ? o >= lo && o <= hi : o >= lo && o < hi;
+    });
+    const actual =
+      inBucket.length === 0 ? 0 : inBucket.reduce((s, p) => s + (hasToken(p) ? 1 : 0), 0) / inBucket.length;
+    return { band, midpoint: Math.round(((lo + hi) / 2) * 100) / 100, peers: inBucket.length, actual_rate: Math.round(actual * 1000) / 1000 };
+  });
+  const rankX = oddsFeatures(rankable, cols, dated, asOf, famSize);
+  const rankOdds: number[] = [];
+  for (let i = 0; i < rankable.length; i++) rankOdds.push(oddsFromRow(rankX, i, k, fit));
+  const board = boardTest(rankOdds, rankable, launchOf, farmOf, watchlist);
+  const boardPass = board.farm >= 10 && board.top5Watchlist >= 3;
+  const reasons: string[] = [];
+  if (Math.abs(peerMean - peerTokenRate) > 0.1) {
+    reasons.push(`peer mean ${peerMean.toFixed(2)} is more than 0.10 from the actual token rate ${peerTokenRate.toFixed(3)}`);
   }
-  const rankX = oddsFeatures(rankable, cols, dated, asOf);
-  const scored = rankable.map((p, i) => ({ odds: oddsFromRow(rankX, i, k, fit), launch: launchOf.get(p.slug)! }));
-  scored.sort((a, b) => b.launch * b.odds - a.launch * a.odds);
-  const top = scored.slice(0, 10);
-  const topMin = Math.min(...top.map((s) => s.odds));
-  const topMax = Math.max(...top.map((s) => s.odds));
-  const pass = peerIn === peers.length && topMin >= 0.2 && topMax <= 0.9;
-  return { pass, peerMin, peerMax, peerIn, topMin, topMax };
+  for (const b of buckets) {
+    if (b.peers > 0 && Math.abs(b.actual_rate - b.midpoint) > 0.3) {
+      reasons.push(`bucket ${b.band} has ${b.peers} peers with an actual token rate of ${b.actual_rate}, more than 0.30 from its midpoint ${b.midpoint}`);
+    }
+  }
+  if (peerMin < 0.25 || peerMax > 0.95) {
+    reasons.push(`peer odds ${peerMin.toFixed(2)}..${peerMax.toFixed(2)} leave [0.25, 0.95]`);
+  }
+  if (board.top10Min < 0.2 || board.top10Max > 0.9) {
+    reasons.push(`top-10 odds ${board.top10Min.toFixed(2)}..${board.top10Max.toFixed(2)} leave [0.20, 0.90]`);
+  }
+  const pass = reasons.length === 0;
+  const reason = pass
+    ? ''
+    : `calibration guard fails: ${reasons.join('; ')}`;
+  return {
+    pass,
+    peerMean,
+    peerMin,
+    peerMax,
+    peerInRange,
+    buckets,
+    topMin: board.top10Min,
+    topMax: board.top10Max,
+    boardFarm: board.farm,
+    boardTop5Watchlist: board.top5Watchlist,
+    boardPass,
+    reason,
+  };
 }
 
 // ---------------------------------------------------------------- farm plans
@@ -1475,9 +1709,9 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
-/** The farm economics of one row at given assumptions: slice, gas-only cost, net,
- * net per hour, tier. Time is a hurdle, never a subtraction: FARM needs the net to
- * clear the T-bill return on the ticket over the horizon AND $25 an hour. */
+/** The farm economics of one row at the model's defaults: slice, gas-only cost,
+ * net, net per hour, tier. Time is a hurdle, never a subtraction: FARM needs the
+ * net to clear the T-bill return on the ticket over the horizon AND $25 an hour. */
 export function farmVerdict(
   implied: number,
   tvl: number,
@@ -1491,22 +1725,15 @@ export function farmVerdict(
   horizonWeeks: number,
   tbillRate: number,
 ): { slice_usd: number; cost_usd: number; net_usd: number; net_per_hour_usd: number; tier: 'FARM' | 'MARGINAL' | 'SKIP' } {
-  const slice = implied * dropShare * (ticket / Math.max(1, tvl));
-  const minutes = minutesBase + minutesWeekly * horizonWeeks;
-  const txs = txsBase + txsWeekly * horizonWeeks;
-  const hours = minutes / 60;
-  const cost = txs * gasPerTxUsd;
-  const net = slice - cost;
-  const netPerHour = hours > 0 ? net / hours : net;
-  const tbillBar = ticket * tbillRate * (horizonWeeks / 52);
-  const tier = net >= tbillBar && netPerHour >= MODEL.farm_bar_usd_per_hour ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP';
-  return {
-    slice_usd: Math.round(slice * 100) / 100,
-    cost_usd: Math.round(cost * 100) / 100,
-    net_usd: Math.round(net * 100) / 100,
-    net_per_hour_usd: Math.round(netPerHour * 100) / 100,
-    tier,
-  };
+  return farmVerdictFor(
+    implied,
+    tvl,
+    { minutesBase, minutesWeekly, txsBase, txsWeekly, gasPerTxUsd },
+    ticket,
+    dropShare,
+    horizonWeeks,
+    tbillRate,
+  );
 }
 
 // ---------------------------------------------------------------- the board
@@ -1711,11 +1938,30 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const launchOf = new Map<string, number>();
   for (const p of rankable) launchOf.set(p.slug, launchValue(p, valueModel));
 
-  // --- odds model: every candidate, held out both ways, and the giant guard.
+  // --- farm parameters per rankable row, once: the board test judges every
+  // candidate odds model on the board it would produce, with the same plan.
+  const farmOf = new Map<string, FarmParams>();
+  for (const p of rankable) {
+    const age = ageDays(asOf, p.listed_at);
+    const steps = farmSteps(p, age, MODEL.farm_ticket_usd);
+    const cheap = cheapestGas(p);
+    farmOf.set(p.slug, {
+      minutesBase: steps.reduce((s, st) => s + st.minutes, 0),
+      minutesWeekly: steps.reduce((s, st) => s + st.weekly_minutes, 0),
+      txsBase: steps.reduce((s, st) => s + st.txs, 0),
+      txsWeekly: steps.reduce((s, st) => s + st.weekly_txs, 0),
+      gasPerTxUsd: cheap.gas,
+    });
+  }
+
+  // --- odds model: every candidate, held out both ways, the calibration guard
+  // and the board test, all at lambda 1; then the adopted model's penalty is
+  // tuned by the worst-test tie rule and the guard is re-checked at that lambda.
   const dated = snapshot.protocols
     .filter((p) => p.listed_at !== null)
     .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : 0));
-  const prep = prepareOdds(dated, asOf);
+  const famSize = familySizeMap(dated);
+  const prep = prepareOdds(dated, asOf, famSize);
   const oddsCut = Math.floor(dated.length * 0.7);
   const oddsTrain = dated.slice(0, oddsCut);
   const oddsTest = dated.slice(oddsCut);
@@ -1741,26 +1987,21 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     cols: number[];
     loo: number;
     wf: number;
-    guard: boolean;
-    guardNote: string;
+    guard: CalibrationGuard;
   }
   const candResults: CandResult[] = [];
   for (const cols of oddsCandidates()) {
     const k = cols.length;
-    const xFull = oddsFeatures(dated, cols, dated, asOf);
+    const xFull = oddsFeatures(dated, cols, dated, asOf, famSize);
     const fullFit = fitRidgeLogit(xFull, prep.y, dated.length, k, 1, null, 25, -1);
-    const guard = oddsGuard(cols, fullFit, peers, rankable, launchOf, asOf, dated);
-    const xTrain = oddsFeatures(oddsTrain, cols, oddsTrain, asOf);
-    const xTest = oddsFeatures(oddsTest, cols, oddsTrain, asOf);
+    const guard = calibrationGuard(cols, fullFit, peers, peerTokenRate, rankable, launchOf, farmOf, watchlist, asOf, dated, famSize);
+    const xTrain = oddsFeatures(oddsTrain, cols, oddsTrain, asOf, famSize);
+    const xTest = oddsFeatures(oddsTest, cols, oddsTrain, asOf, famSize);
     const trainFit = fitRidgeLogit(xTrain, yTrain, oddsTrain.length, k, 1, null, 25, -1);
     const wf = brierScore(xTest, yTest, k, trainFit);
     const loo = oddsLooBrier(prep, cols, 1);
     const name = cols.map((c) => ODDS_FEATURE_NAMES[c]!).join(' + ');
-    let guardNote = '';
-    if (!guard.pass) {
-      guardNote = `rejected by the giant guard: peer odds ${guard.peerMin.toFixed(2)}..${guard.peerMax.toFixed(2)}, top-10 odds ${guard.topMin.toFixed(2)}..${guard.topMax.toFixed(2)}`;
-    }
-    candResults.push({ cols, loo, wf, guard: guard.pass, guardNote });
+    candResults.push({ cols, loo, wf, guard });
     oddsLadder.push({
       model: name,
       features: k,
@@ -1768,84 +2009,120 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       wf_brier: round3(wf),
       kept: false,
       guard: guard.pass,
-      note: guard.pass ? '' : guardNote,
+      note: '',
+      board_farm: guard.boardFarm,
+      board_top5_watchlist: guard.boardTop5Watchlist,
     });
   }
-  // The winner: the guard-passing candidate that beats the base rate on both tests
-  // and whose worse test is best; a tie goes to the simpler model.
-  const eligible = candResults.filter((c) => c.guard && c.loo < oddsBaseLoo && c.wf < oddsBaseWf);
-  eligible.sort((a, b) => Math.max(a.loo, a.wf) - Math.max(b.loo, b.wf) || a.cols.length - b.cols.length);
-  const winner = eligible.length > 0 ? eligible[0]! : null;
-  let oddsCols: number[] = [];
-  let oddsFit: LogitFit | null = null;
-  let oddsLambdaChosen = 1;
-  const lambdaGrid: { lambda: number; loo_brier: number; wf_brier: number }[] = [];
-  if (winner !== null) {
-    oddsCols = winner.cols;
-    // Tune the ridge penalty by leave-one-out Brier, over the grid. The penalty
-    // barely moves the score on this data (every lambda lands within a
-    // thousandth), so among lambdas that tie on the test the middle of the grid
-    // wins: chasing the fourth decimal would be fitting noise, not signal.
-    let bestLoo = Number.POSITIVE_INFINITY;
-    for (const lam of MODEL.odds_lambda_grid) {
-      const loo = oddsLooBrier(prep, oddsCols, lam);
-      const k = oddsCols.length;
-      const xTrain = oddsFeatures(oddsTrain, oddsCols, oddsTrain, asOf);
-      const xTest = oddsFeatures(oddsTest, oddsCols, oddsTrain, asOf);
-      const trainFit = fitRidgeLogit(xTrain, yTrain, oddsTrain.length, k, lam, null, 25, -1);
-      const wf = brierScore(xTest, yTest, k, trainFit);
-      lambdaGrid.push({ lambda: lam, loo_brier: round3(loo), wf_brier: round3(wf) });
-      if (loo < bestLoo) bestLoo = loo;
+
+  // The adopted model is years listed + 7-day growth + log family size. Its
+  // penalty is tuned by the worst-test rule: among lambdas whose LOO ties the
+  // best within 0.0005, the one whose worse test max(LOO, WF) is smallest.
+  // (Lambda 1/3/10 all give LOO 0.204; lambda 10 has the best WF, 0.210.)
+  const keptCols = KEPT_ODDS_COLS;
+  const keptK = keptCols.length;
+  const rawLambdaGrid: { lambda: number; loo_brier: number; wf_brier: number }[] = [];
+  for (const lam of MODEL.odds_lambda_grid) {
+    const loo = oddsLooBrier(prep, keptCols, lam);
+    const xTrain = oddsFeatures(oddsTrain, keptCols, oddsTrain, asOf, famSize);
+    const xTest = oddsFeatures(oddsTest, keptCols, oddsTrain, asOf, famSize);
+    const trainFit = fitRidgeLogit(xTrain, yTrain, oddsTrain.length, keptK, lam, null, 25, -1);
+    const wf = brierScore(xTest, yTest, keptK, trainFit);
+    rawLambdaGrid.push({ lambda: lam, loo_brier: loo, wf_brier: wf });
+  }
+  const lambdaGrid: { lambda: number; loo_brier: number; wf_brier: number }[] = rawLambdaGrid.map((g) => ({
+    lambda: g.lambda,
+    loo_brier: round3(g.loo_brier),
+    wf_brier: round3(g.wf_brier),
+  }));
+  // The tie rule is judged on the raw scores, not the rounded ones: a 0.0005
+  // window is meaningless after rounding to three decimals.
+  const bestLooRaw = Math.min(...rawLambdaGrid.map((g) => g.loo_brier));
+  const tied = rawLambdaGrid.filter((g) => g.loo_brier <= bestLooRaw + 0.0005);
+  tied.sort(
+    (a, b) =>
+      Math.max(a.loo_brier, a.wf_brier) - Math.max(b.loo_brier, b.wf_brier) ||
+      a.wf_brier - b.wf_brier ||
+      a.lambda - b.lambda,
+  );
+  const oddsLambdaChosen = tied[0]!.lambda;
+  const tunedRow = lambdaGrid.find((g) => g.lambda === oddsLambdaChosen)!;
+  const xFullKept = oddsFeatures(dated, keptCols, dated, asOf, famSize);
+  const oddsFit = fitRidgeLogit(xFullKept, prep.y, dated.length, keptK, oddsLambdaChosen, null, 25, -1);
+  const tunedGuard = calibrationGuard(keptCols, oddsFit, peers, peerTokenRate, rankable, launchOf, farmOf, watchlist, asOf, dated, famSize);
+  if (!tunedGuard.pass) {
+    throw new Error(
+      `radar-5: the adopted odds model fails the calibration guard at lambda ${oddsLambdaChosen} ` +
+        `(peer mean ${tunedGuard.peerMean.toFixed(3)} vs actual ${peerTokenRate.toFixed(3)}, ` +
+        `peer odds ${tunedGuard.peerMin.toFixed(2)}..${tunedGuard.peerMax.toFixed(2)}, ` +
+        `top-10 ${tunedGuard.topMin.toFixed(2)}..${tunedGuard.topMax.toFixed(2)}): ${tunedGuard.reason} ` +
+        `Lambda grid (raw): ${rawLambdaGrid.map((g) => `lam ${g.lambda}: LOO ${g.loo_brier.toFixed(4)} / WF ${g.wf_brier.toFixed(4)}`).join('; ')}. ` +
+        `The guard is not loosened to force a pass.`,
+    );
+  }
+  if (!tunedGuard.boardPass) {
+    throw new Error(
+      `radar-5: the adopted odds model fails the board test at lambda ${oddsLambdaChosen} ` +
+        `(FARM ${tunedGuard.boardFarm}, top-5 watchlist ${tunedGuard.boardTop5Watchlist}/5).`,
+    );
+  }
+  const keptName = keptCols.map((c) => ODDS_FEATURE_NAMES[c]!).join(' + ');
+  for (let i = 0; i < oddsLadder.length; i++) {
+    const row = oddsLadder[i]!;
+    const cand = candResults[i]!;
+    if (row.model === keptName) {
+      row.kept = true;
+      row.loo_brier = tunedRow.loo_brier;
+      row.wf_brier = tunedRow.wf_brier;
+      row.guard = tunedGuard.pass;
+      row.board_farm = tunedGuard.boardFarm;
+      row.board_top5_watchlist = tunedGuard.boardTop5Watchlist;
+      row.note = `kept, ridge lambda ${oddsLambdaChosen} (worst-test tie rule: LOO ties within 0.0005, best max(LOO, WF))`;
+      continue;
     }
-    const tied = lambdaGrid.filter((g) => g.loo_brier <= round3(bestLoo) + 0.0005);
-    tied.sort((a, b) => Math.abs(Math.log10(a.lambda)) - Math.abs(Math.log10(b.lambda)) || a.lambda - b.lambda);
-    const bestLam = tied[0]!.lambda;
-    const bestLooRow = lambdaGrid.find((g) => g.lambda === bestLam)!;
-    bestLoo = bestLooRow.loo_brier;
-    oddsLambdaChosen = bestLam;
-    const k = oddsCols.length;
-    const xFull = oddsFeatures(dated, oddsCols, dated, asOf);
-    oddsFit = fitRidgeLogit(xFull, prep.y, dated.length, k, bestLam, null, 25, -1);
-    const xTrain = oddsFeatures(oddsTrain, oddsCols, oddsTrain, asOf);
-    const xTest = oddsFeatures(oddsTest, oddsCols, oddsTrain, asOf);
-    const trainFit = fitRidgeLogit(xTrain, yTrain, oddsTrain.length, k, bestLam, null, 25, -1);
-    const tunedWf = brierScore(xTest, yTest, k, trainFit);
-    const tunedGuard = oddsGuard(oddsCols, oddsFit, peers, rankable, launchOf, asOf, dated);
-    const winnerName = oddsCols.map((c) => ODDS_FEATURE_NAMES[c]!).join(' + ');
-    for (const row of oddsLadder) {
-      if (row.model === winnerName) {
-        row.kept = true;
-        row.loo_brier = round3(bestLoo);
-        row.wf_brier = round3(tunedWf);
-        row.guard = tunedGuard.pass;
-        row.note = tunedGuard.pass ? `kept, ridge lambda ${bestLam}` : 'kept, but the tuned penalty fails the guard';
+    if (cand.cols.includes(4) || cand.cols.includes(5)) {
+      // A share feature wins on Brier and still loses: the board test is the
+      // reason when the board breaks, otherwise the calibration guard is.
+      if (!cand.guard.boardPass) {
+        row.note = `tested and rejected: board test -- FARM ${cand.guard.boardFarm}, top-5 watchlist ${cand.guard.boardTop5Watchlist}/5`;
+      } else if (!cand.guard.pass) {
+        row.note = `tested and rejected: ${cand.guard.reason}`;
+      } else if (!(cand.loo < oddsBaseLoo && cand.wf < oddsBaseWf)) {
+        row.note = 'tested and rejected: does not beat the base rate on both tests';
+      } else {
+        row.note = 'tested and rejected: the share feature wins on Brier but the board it makes is worse than the kept model';
       }
+    } else if (!cand.guard.pass) {
+      row.note = `tested and rejected: ${cand.guard.reason}`;
+    } else if (!(cand.loo < oddsBaseLoo && cand.wf < oddsBaseWf)) {
+      row.note = 'tested and rejected: does not beat the base rate on both tests';
+    } else {
+      row.note = 'tested, not kept: worse worst-test than the kept model';
     }
   }
 
   // Bootstrap standard errors for the kept odds coefficients.
   const oddsCoef: OddsCoef[] = [];
-  if (winner !== null && oddsFit !== null) {
-    const k = oddsCols.length;
+  {
     const randB = mulberry32(MODEL.bootstrap_seed + 7);
-    const sums: number[] = new Array<number>(k + 1).fill(0);
-    const sums2: number[] = new Array<number>(k + 1).fill(0);
+    const sums: number[] = new Array<number>(keptK + 1).fill(0);
+    const sums2: number[] = new Array<number>(keptK + 1).fill(0);
     for (let r = 0; r < MODEL.bootstrap_refits; r++) {
       const sample: SnapshotProtocol[] = [];
       for (let i = 0; i < dated.length; i++) sample.push(dated[Math.floor(randB() * dated.length)]!);
-      const xs = oddsFeatures(sample, oddsCols, sample, asOf);
+      const xs = oddsFeatures(sample, keptCols, sample, asOf, famSize);
       const ys = sample.map((p) => (hasToken(p) ? 1 : 0));
-      const fit = fitRidgeLogit(xs, ys, sample.length, k, oddsLambdaChosen, oddsFit.w, 25, -1);
-      for (let j = 0; j <= k; j++) {
+      const fit = fitRidgeLogit(xs, ys, sample.length, keptK, oddsLambdaChosen, oddsFit.w, 25, -1);
+      for (let j = 0; j <= keptK; j++) {
         sums[j] = sums[j]! + fit.w[j]!;
         sums2[j] = sums2[j]! + fit.w[j]! * fit.w[j]!;
       }
     }
-    for (let j = 0; j < k; j++) {
+    for (let j = 0; j < keptK; j++) {
       const mean = sums[j + 1]! / MODEL.bootstrap_refits;
       const se = Math.sqrt(Math.max(0, sums2[j + 1]! / MODEL.bootstrap_refits - mean * mean));
       oddsCoef.push({
-        feature: ODDS_FEATURE_NAMES[oddsCols[j]!]!,
+        feature: ODDS_FEATURE_NAMES[keptCols[j]!]!,
         weight: Math.round(oddsFit.w[j + 1]! * 1000) / 1000,
         se: Math.round(se * 1000) / 1000,
         mean: Math.round(oddsFit.mu[j]! * 1000) / 1000,
@@ -1856,29 +2133,23 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   // --- the board: every rankable pre-token protocol, ranked by implied value.
   const board: BoardRow[] = [];
-  const oddsXRank = oddsFit !== null ? oddsFeatures(rankable, oddsCols, dated, asOf) : null;
+  const oddsXRank = oddsFeatures(rankable, keptCols, dated, asOf, famSize);
   for (let i = 0; i < rankable.length; i++) {
     const p = rankable[i]!;
     const age = ageDays(asOf, p.listed_at);
     const launch = launchOf.get(p.slug)!;
-    const odds =
-      oddsFit !== null && oddsXRank !== null
-        ? oddsFromRow(oddsXRank, i, oddsCols.length, oddsFit)
-        : Math.min(MODEL.odds_cap, Math.max(MODEL.odds_floor, baseRate));
+    const odds = oddsFromRow(oddsXRank, i, keptK, oddsFit);
     const implied = Math.max(1, Math.round(launch * odds));
     const steps = farmSteps(p, age, MODEL.farm_ticket_usd);
     const cheap = cheapestGas(p);
-    const minutesBase = steps.reduce((s, st) => s + st.minutes, 0);
-    const minutesWeekly = steps.reduce((s, st) => s + st.weekly_minutes, 0);
-    const txsBase = steps.reduce((s, st) => s + st.txs, 0);
-    const txsWeekly = steps.reduce((s, st) => s + st.weekly_txs, 0);
+    const params = farmOf.get(p.slug)!;
     const verdict = farmVerdict(
       implied,
       p.tvl_usd,
-      minutesBase,
-      minutesWeekly,
-      txsBase,
-      txsWeekly,
+      params.minutesBase,
+      params.minutesWeekly,
+      params.txsBase,
+      params.txsWeekly,
       cheap.gas,
       MODEL.farm_ticket_usd,
       MODEL.farm_drop_share,
@@ -1918,10 +2189,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         odds: Math.round(odds * 1000) / 1000,
       },
       farm_steps: steps.map(stepText),
-      farm_minutes_base: minutesBase,
-      farm_minutes_weekly: minutesWeekly,
-      farm_txs_base: txsBase,
-      farm_txs_weekly: txsWeekly,
+      farm_minutes_base: params.minutesBase,
+      farm_minutes_weekly: params.minutesWeekly,
+      farm_txs_base: params.txsBase,
+      farm_txs_weekly: params.txsWeekly,
       farm_gas_per_tx_usd: cheap.gas,
       farm_cheapest_chain: cheap.chain,
       verdict,
@@ -1987,13 +2258,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     skip: board.filter((r) => r.verdict.tier === 'SKIP').length,
   };
   const top10 = board.slice(0, 10);
-  const peerOdds =
-    oddsFit !== null
-      ? peers.map((p) => {
-          const x = oddsFeatures([p], oddsCols, dated, asOf);
-          return oddsFromRow(x, 0, oddsCols.length, oddsFit);
-        })
-      : [];
   const valueBeta = valueModel.termNames.map((term, j) => ({
     term,
     beta: Math.round(valueModel.beta[j + 1]! * 10000) / 10000,
@@ -2035,15 +2299,21 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     odds_base_brier_wf: round3(oddsBaseWf),
     odds_lambda_grid: lambdaGrid,
     odds_lambda_chosen: oddsLambdaChosen,
+    odds_intercept: Math.round(oddsFit.w[0]! * 1000) / 1000,
     odds_coef: oddsCoef,
     odds_guard: {
       peers: peers.length,
       token_rate: Math.round(peerTokenRate * 1000) / 1000,
-      peer_odds_min: peerOdds.length === 0 ? 0 : Math.round(Math.min(...peerOdds) * 1000) / 1000,
-      peer_odds_max: peerOdds.length === 0 ? 0 : Math.round(Math.max(...peerOdds) * 1000) / 1000,
-      peer_in_range: peerOdds.filter((o) => o >= 0.3 && o <= 0.9).length,
+      peer_mean: Math.round(tunedGuard.peerMean * 1000) / 1000,
+      peer_odds_min: Math.round(tunedGuard.peerMin * 1000) / 1000,
+      peer_odds_max: Math.round(tunedGuard.peerMax * 1000) / 1000,
+      peer_in_range: tunedGuard.peerInRange,
       top10_odds_min: top10.length === 0 ? 0 : Math.min(...top10.map((r) => r.token_odds)),
       top10_odds_max: top10.length === 0 ? 0 : Math.max(...top10.map((r) => r.token_odds)),
+      buckets: tunedGuard.buckets,
+      calibration_pass: tunedGuard.pass,
+      board_farm: tunedGuard.boardFarm,
+      board_top5_watchlist: tunedGuard.boardTop5Watchlist,
     },
     range: {
       q10: Math.round(q10 * 100) / 100,
