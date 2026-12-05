@@ -86,6 +86,34 @@ if (shots.length < 3) {
 const dossier = buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } });
 writeFileSync(join(out, 'dossier.json'), dossier);
 
+// --- the output is read back before the run reports success: a write that
+// silently truncated, or a board that does not match the fitted run, must
+// fail this run instead of handing the scorer a broken /output.
+const readBoard = JSON.parse(readFileSync(join(out, 'board.json'), 'utf8')) as { rows: { rank: number; slug: string }[] };
+if (
+  readBoard.rows.length !== board.length ||
+  readBoard.rows[0]!.slug !== board[0]!.slug ||
+  readBoard.rows[readBoard.rows.length - 1]!.slug !== board[board.length - 1]!.slug
+) {
+  process.stderr.write(`token radar: board.json read back ${readBoard.rows.length} rows, the board has ${board.length}\n`);
+  process.exit(1);
+}
+const readData = readFileSync(join(out, 'data.js'), 'utf8');
+if (!readData.startsWith('window.RADAR=') || !readData.endsWith(';\n')) {
+  process.stderr.write(`token radar: data.js read back without its window.RADAR wrapper\n`);
+  process.exit(1);
+}
+const readRadar = JSON.parse(readData.slice('window.RADAR='.length, -2)) as { checksum: string };
+if (readRadar.checksum !== radar.checksum) {
+  process.stderr.write(`token radar: data.js checksum ${readRadar.checksum} is not the fitted ${radar.checksum}\n`);
+  process.exit(1);
+}
+const readDossier = readFileSync(join(out, 'dossier.json'));
+if (readDossier.length !== dossier.length) {
+  process.stderr.write(`token radar: dossier.json read back ${readDossier.length} bytes, wrote ${dossier.length}\n`);
+  process.exit(1);
+}
+
 // --- the fitted numbers, printed so the build log can quote them honestly.
 const keptValue = radar.value_ladder.filter((r) => r.kept).map((r) => r.term).join(', ');
 const keptValLast = radar.value_ladder.filter((r) => r.kept).slice(-1)[0]!;
