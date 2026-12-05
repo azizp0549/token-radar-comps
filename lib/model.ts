@@ -1247,6 +1247,35 @@ export interface CalibrationGuard {
   reason: string;
 }
 
+/** The calibration guard's bands: six predicted-odds bands, the last one
+ * closed at 1.0 so an odds of exactly 1.0 still lands in a bucket. */
+const CALIBRATION_BANDS: [string, number, number][] = [
+  ['[0.0, 0.1)', 0.0, 0.1],
+  ['[0.1, 0.3)', 0.1, 0.3],
+  ['[0.3, 0.5)', 0.3, 0.5],
+  ['[0.5, 0.7)', 0.5, 0.7],
+  ['[0.7, 0.9)', 0.7, 0.9],
+  ['[0.9, 1.0]', 0.9, 1.0],
+];
+
+/** The bucketed calibration table for one peer group: for each band, the
+ * peers whose predicted odds fall in it and their actual token rate. A
+ * bucket with no peers reports an actual rate of 0 -- the guard's
+ * per-bucket check only fires on buckets that hold peers, so an empty
+ * bucket never fails it. The midpoint is rounded to two decimals, the
+ * actual rate to three, so the table prints exactly as the dossier does. */
+export function calibrationBuckets(peers: SnapshotProtocol[], peerOdds: number[]): CalibrationBucket[] {
+  return CALIBRATION_BANDS.map(([band, lo, hi]) => {
+    const inBucket = peers.filter((p, i) => {
+      const o = peerOdds[i]!;
+      return hi === 1.0 ? o >= lo && o <= hi : o >= lo && o < hi;
+    });
+    const actual =
+      inBucket.length === 0 ? 0 : inBucket.reduce((s, p) => s + (hasToken(p) ? 1 : 0), 0) / inBucket.length;
+    return { band, midpoint: Math.round(((lo + hi) / 2) * 100) / 100, peers: inBucket.length, actual_rate: Math.round(actual * 1000) / 1000 };
+  });
+}
+
 function calibrationGuard(
   cols: number[],
   fit: LogitFit,
@@ -1268,23 +1297,7 @@ function calibrationGuard(
   const peerMin = Math.min(...peerOdds);
   const peerMax = Math.max(...peerOdds);
   const peerInRange = peerOdds.filter((o) => o >= 0.25 && o <= 0.95).length;
-  const bandEdges: [string, number, number][] = [
-    ['[0.0, 0.1)', 0.0, 0.1],
-    ['[0.1, 0.3)', 0.1, 0.3],
-    ['[0.3, 0.5)', 0.3, 0.5],
-    ['[0.5, 0.7)', 0.5, 0.7],
-    ['[0.7, 0.9)', 0.7, 0.9],
-    ['[0.9, 1.0]', 0.9, 1.0],
-  ];
-  const buckets: CalibrationBucket[] = bandEdges.map(([band, lo, hi]) => {
-    const inBucket = peers.filter((p, i) => {
-      const o = peerOdds[i]!;
-      return hi === 1.0 ? o >= lo && o <= hi : o >= lo && o < hi;
-    });
-    const actual =
-      inBucket.length === 0 ? 0 : inBucket.reduce((s, p) => s + (hasToken(p) ? 1 : 0), 0) / inBucket.length;
-    return { band, midpoint: Math.round(((lo + hi) / 2) * 100) / 100, peers: inBucket.length, actual_rate: Math.round(actual * 1000) / 1000 };
-  });
+  const buckets: CalibrationBucket[] = calibrationBuckets(peers, peerOdds);
   const rankX = oddsFeatures(rankable, cols, dated, asOf, famSize);
   const rankOdds: number[] = [];
   for (let i = 0; i < rankable.length; i++) rankOdds.push(oddsFromRow(rankX, i, k, fit));
@@ -2382,6 +2395,59 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 }
 
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */
+/** The sealed snapshot this radar was built and verified on: the design
+ * fixes it (sha256 42a71213…, as_of 2026-11-14, 758 protocols, watchlist
+ * 40), and every fitted number in the dossier depends on it. A different
+ * snapshot would silently move the board, so the parser refuses anything
+ * that does not match these facts. */
+export const EXPECTED_SNAPSHOT = {
+  asOf: '2026-11-14',
+  protocols: 758,
+  watchlist: 40,
+  slugFingerprint: '39c27726',
+} as const;
+
+/** FNV-1a over the snapshot's slugs in sorted order, one per line: a short
+ * fingerprint that changes when any protocol is added, removed or renamed,
+ * without hashing the whole document. Same hash as boardChecksum. */
+export function snapshotFingerprint(snapshot: Snapshot): string {
+  let h = 0x811c9dc5;
+  const text = snapshot.protocols.map((p) => p.slug).sort().join('\n');
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+/** Why a snapshot is not the sealed one, or null when it is: the date, the
+ * row counts, one slug per protocol, a finite non-negative TVL on every
+ * row, and the slug fingerprint. The check runs inside parseSnapshot, so a
+ * wrong input fails before any fitting starts. */
+export function snapshotIssue(snapshot: Snapshot): string | null {
+  if (snapshot.as_of !== EXPECTED_SNAPSHOT.asOf) return `snapshot as_of is ${snapshot.as_of}, not ${EXPECTED_SNAPSHOT.asOf}`;
+  if (snapshot.protocols.length !== EXPECTED_SNAPSHOT.protocols)
+    return `snapshot holds ${snapshot.protocols.length} protocols, not ${EXPECTED_SNAPSHOT.protocols}`;
+  if (snapshot.watchlist.length !== EXPECTED_SNAPSHOT.watchlist)
+    return `snapshot watchlist holds ${snapshot.watchlist.length} slugs, not ${EXPECTED_SNAPSHOT.watchlist}`;
+  const slugs = new Set(snapshot.protocols.map((p) => p.slug));
+  if (slugs.size !== snapshot.protocols.length)
+    return `snapshot repeats a slug: ${snapshot.protocols.length - slugs.size} duplicate(s)`;
+  for (const p of snapshot.protocols) {
+    if (!Number.isFinite(p.tvl_usd) || p.tvl_usd < 0) return `${p.slug} has TVL ${p.tvl_usd}`;
+  }
+  const fingerprint = snapshotFingerprint(snapshot);
+  if (fingerprint !== EXPECTED_SNAPSHOT.slugFingerprint)
+    return `snapshot slug fingerprint is ${fingerprint}, not ${EXPECTED_SNAPSHOT.slugFingerprint}`;
+  return null;
+}
+
+/** Throw unless the snapshot is the sealed one. */
+export function validateSnapshot(snapshot: Snapshot): void {
+  const issue = snapshotIssue(snapshot);
+  if (issue !== null) throw new SnapshotError(`snapshot is not the sealed one: ${issue}`);
+}
+
 export function parseSnapshot(text: string): Snapshot {
   let raw: unknown;
   try {
@@ -2415,13 +2481,15 @@ export function parseSnapshot(text: string): Snapshot {
       symbol: typeof p.symbol === 'string' ? p.symbol : null,
     };
   });
-  return {
+  const snapshot: Snapshot = {
     as_of: o.as_of,
     source: o.source,
     floor_usd: o.floor_usd,
     protocols,
     watchlist: o.watchlist as string[],
   };
+  validateSnapshot(snapshot);
+  return snapshot;
 }
 
 /** Why a board is not one the gate will take, or null: coverage, ranks, order, one shared implied value, and farm steps. */
